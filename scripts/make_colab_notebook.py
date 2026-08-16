@@ -65,15 +65,20 @@ print("deps installed")
     md("""
 ### Get the harness onto Colab
 
-Set `REPO_URL` if you have pushed the project to GitHub. Otherwise run the cell and
-upload a zip of the `video-codec-confound` directory when prompted.
+Clones from GitHub by default. Clear `REPO_URL` to upload a zip instead.
+
+Re-run this cell after pushing changes — it pulls if the clone already exists, so the
+notebook picks up harness updates without a fresh runtime.
 """),
     code("""
 import os, sys, zipfile, shutil
 from pathlib import Path
 
-REPO_URL = ""          # e.g. "https://github.com/you/video-codec-confound.git"
+REPO_URL = "https://github.com/MostafaGalal1/video-codec-confound.git"
 PROJECT = Path("/content/video-codec-confound")
+
+if REPO_URL and PROJECT.exists():
+    !cd {PROJECT} && git pull -q && echo "pulled latest"
 
 if REPO_URL:
     if not PROJECT.exists():
