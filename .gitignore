@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Experiment outputs — regenerable, and video re-encodes are large
+vcc_work/
+work/
+encoded/
+results/
+manifests/
+*.jsonl
+!tests/**/*.jsonl
+
+# Benchmark data — never commit video corpora
+data/
+videos/
+*.mp4
+*.mkv
+*.webm
+*.avi
+*.mov
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

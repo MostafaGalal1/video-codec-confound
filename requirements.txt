@@ -1,0 +1,16 @@
+# Core analysis — needed for everything
+numpy>=1.26
+scipy>=1.11
+
+# Decoding backends — needed for the CPU-only divergence experiment
+av>=12.0
+opencv-python-headless>=4.9
+
+# Model inference — only needed for the accuracy experiment (stage 3)
+# torch>=2.4
+# transformers>=4.49
+# accelerate>=0.34
+# qwen-vl-utils>=0.0.8
+
+# Testing
+pytest>=8.0
