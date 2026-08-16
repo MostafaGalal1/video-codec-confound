@@ -24,9 +24,12 @@ This is a **pilot**. Be precise about what has and has not been shown.
 - **The naive seek-and-grab path is not, and its error scales with GOP length.**
   Mean absolute pixel difference vs. a sequential decode: **5.88** with dense
   keyframes, **17.55** at scene-cut keyframes, **81.57** with one keyframe.
-- **OpenCV returns the right frames but not the same pixels** (mean abs diff ≈ 0.93),
+- **OpenCV returns the right frames but not the same pixels** (mean abs diff ≈ 0.7–0.9),
   because its bundled ffmpeg build differs. Bitwise reproducibility across
   environments is therefore not achievable, though the difference is imperceptible.
+  This is small enough to be invisible and large enough to break exact equality on
+  every pixel, which is exactly what makes it dangerous as a measurement artifact —
+  see below.
 
 ### Not yet shown — this is the open question
 
@@ -46,12 +49,43 @@ as one.
 | `vcc/config.py` | The encoding grid. Each condition changes exactly one variable. |
 | `vcc/encoding.py` | ffmpeg re-encode and probe, including keyframe positions. |
 | `vcc/sampling.py` | Index conventions for "uniformly sample N frames". Pure. |
-| `vcc/decoding.py` | Four decode backends and pixel-level divergence. |
+| `vcc/decoding.py` | Decode backends, each paired to its own-library reference. |
 | `vcc/metrics.py` | Paired stats: flip rate, exact McNemar, bootstrap CI. |
+| `vcc/multiplicity.py` | Holm correction across the family of grid comparisons. |
 | `vcc/ranking.py` | Whether encoding reorders models, significance-gated. |
 | `vcc/models.py` | Qwen2.5-VL scored by option log-likelihood. |
 | `vcc/benchmark.py` | JSONL manifest loading and validation. |
+| `vcc/verify.py` | Proof that models run in sequence read identical inputs. |
 | `vcc/runner.py` | Grid orchestration and summary. |
+
+### Three corrections that changed the numbers
+
+These were live bugs in the measurement, not hypotheticals. Each produced a
+plausible-looking result that was wrong.
+
+**Each backend is compared against a sequential decode from its own library.**
+Comparing `opencv_seek` against the PyAV reference measures two things at once:
+which frame came back, and how that library rounds YUV to RGB. The colour
+difference is ~0.7 mean absolute levels — imperceptible, but nonzero on nearly
+every pixel, so *every* frame compared as non-identical. OpenCV scored 0.00
+identical across all eight conditions, including the untouched `source`
+condition, which was the tell: a decoder cannot mis-seek a file that was never
+re-encoded. Against `opencv_sequential` it scores 1.00. The seek was
+frame-accurate the whole time and the metric was measuring colorimetry.
+`REFERENCE_FOR` now pins each backend to its own reference.
+
+**decord is in the grid.** It is the frame sampler in LLaVA-NeXT-Video,
+Video-ChatGPT and much of the published evaluation code, so a study of decode
+paths that omits it is measuring a strawman. `pyav_keyframe_only` diverging only
+shows that a naive pattern is fragile; decord diverging would say published
+numbers were produced that way.
+
+**p-values are Holm-corrected across the whole grid.** One McNemar test per
+(condition, model) cell is eight tests for the pilot grid; at an uncorrected 0.05
+the family-wise false-positive rate is about a third — the same order as the
+effect being looked for. A cell with six discordant pairs all in one direction
+has a raw p of 0.031 and an adjusted p of 0.125. Both are reported;
+`significant` follows the adjusted one.
 
 ### Two design decisions that carry the study
 
@@ -115,9 +149,23 @@ Manifest format, if you want to write your own:
 {"item_id": "tv_0001", "video": "videos/abc.mp4", "question": "What happens first?", "options": ["He sits", "He stands"], "answer_index": 1}
 ```
 
-**Stage 3 — accuracy across the grid (GPU).** Run `run_grid` over `PILOT_GRID` with
-two or more models; two is the minimum for a ranking claim. On Apple silicon the
-model wrapper selects MPS automatically and sets `PYTORCH_ENABLE_MPS_FALLBACK=1`.
+`--max-seconds` bounds the cost: each condition now runs three full sequential
+decodes, one per decoding library, so a single long clip can outweigh a dozen
+short ones. It prints how many clips it skipped. decord ships wheels only for
+Linux/x86_64; elsewhere the run names it as unmeasured rather than silently
+producing a narrower table.
+
+**Stage 3 — accuracy across the grid (GPU).** Run `run_streaming` over `PILOT_GRID`
+with two or more models; two is the minimum for a ranking claim. On Apple silicon
+the model wrapper selects MPS automatically and sets `PYTORCH_ENABLE_MPS_FALLBACK=1`.
+
+Run models in one `run_streaming` call where they fit — they then share a single
+decode and provably see identical pixels. Where they do not fit and must run
+sequentially, pass `cleanup=False` so the re-encodes survive between passes and
+`encode` hands the second model the same files rather than regenerating them.
+Otherwise every cross-model claim rests on ffmpeg being bit-reproducible, which
+is an assumption the study never tested. `vcc.verify` hashes the encoded set
+after each model so this is checked rather than asserted.
 
 ## Caveats to keep in the paper
 
@@ -128,3 +176,10 @@ model wrapper selects MPS automatically and sets `PYTORCH_ENABLE_MPS_FALLBACK=1`
   significant — supports the claim that encoding reorders models.
 - The `opencv_seek` pixel difference is specific to this environment's bundled ffmpeg
   and may not reproduce elsewhere. Report the versions.
+- `x264 --preset` is held constant across conditions but is itself a free parameter;
+  the pilot uses `veryfast` because `medium` cost ~37s per condition on a 2-vCPU
+  machine. It changes the rate–distortion tradeoff at a given CRF identically for
+  every condition, so comparisons stay valid — but report which was used.
+- A pilot of ~100 items cannot detect a two-point accuracy shift. Report the item
+  count next to every result, and treat the flip rate — not the accuracy delta — as
+  the quantity the pilot can actually estimate.
