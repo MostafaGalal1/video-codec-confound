@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .benchmark import BenchmarkItem, missing_videos
 from .config import (
+    BOOTSTRAP_ALPHA,
     DEFAULT_NUM_FRAMES,
     REFERENCE_CONDITION,
     EncodingCondition,
@@ -22,6 +23,7 @@ from .decoding import AVAILABLE_BACKENDS
 from .encoding import encode, probe
 from .metrics import ItemOutcome, flip_stats
 from .models import VideoQAModel
+from .multiplicity import holm_adjusted
 from .ranking import ModelOutcomes, ranking_comparison
 from .sampling import CONVENTIONS
 from .store import OutcomeRecord, OutcomeStore
@@ -242,28 +244,54 @@ def run_streaming(
 
 
 def summarise(results: dict[str, ModelOutcomes]) -> dict:
-    """Paired stats for every condition against the reference, plus ranking checks."""
+    """Paired stats for every condition against the reference, plus ranking checks.
+
+    Every (condition, model) McNemar test belongs to one family, so the p-values
+    are Holm-corrected across the whole grid before anything is called
+    significant. Judged individually, eight tests at 0.05 would produce a false
+    positive about a third of the time — the same order as the effect being
+    looked for. Both the raw and adjusted values are reported; `significant`
+    refers to the adjusted one.
+    """
     if REFERENCE_CONDITION not in results:
         raise ValueError(
             f"reference condition {REFERENCE_CONDITION!r} absent; got {sorted(results)}"
         )
     reference = results[REFERENCE_CONDITION]
-    per_condition = {}
+
+    stats_by_cell = {
+        (condition, name): flip_stats(reference[name], outcomes)
+        for condition, model_outcomes in results.items()
+        if condition != REFERENCE_CONDITION
+        for name, outcomes in model_outcomes.items()
+    }
+    adjusted = holm_adjusted(
+        {f"{condition}:{name}": cell.mcnemar_p for (condition, name), cell in stats_by_cell.items()}
+    )
+
+    per_condition: dict[str, dict] = {}
     for condition, model_outcomes in results.items():
         if condition == REFERENCE_CONDITION:
             continue
+        per_model = {}
+        for name in model_outcomes:
+            cell = asdict(stats_by_cell[(condition, name)])
+            cell["mcnemar_p_holm"] = adjusted[f"{condition}:{name}"]
+            cell["significant"] = cell["mcnemar_p_holm"] < BOOTSTRAP_ALPHA
+            per_model[name] = cell
         per_condition[condition] = {
-            "per_model": {
-                name: asdict(flip_stats(reference[name], outcomes))
-                for name, outcomes in model_outcomes.items()
-            },
+            "per_model": per_model,
             "ranking": (
                 asdict(ranking_comparison(condition, reference, model_outcomes))
                 if len(model_outcomes) >= 2
                 else None
             ),
         }
-    return per_condition
+    return {
+        "n_tests_in_family": len(stats_by_cell),
+        "correction": "holm-bonferroni",
+        "conditions": per_condition,
+    }
 
 
 def save_summary(summary: dict, path: Path) -> None:

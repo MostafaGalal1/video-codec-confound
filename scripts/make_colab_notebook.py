@@ -308,7 +308,9 @@ Paired statistics against the `source` condition. Analysis trims to items scored
 Read three things, in this order:
 
 - **flip_rate** — share of answers that changed. Can be large while accuracy is flat.
-- **McNemar p** — whether the accuracy change itself is significant.
+- **p_holm** — whether the accuracy change survives correction. Every (condition, model)
+  test belongs to one family; eight of them judged at 0.05 would throw a false positive
+  about a third of the time, so the raw p is shown but the *adjusted* one decides.
 - **significant inversions** — the only evidence that encoding *reorders* models. A raw
   inversion at pilot sample sizes is mostly noise.
 """),
@@ -328,17 +330,22 @@ if not common:
 summary = summarise(trim_to_common_items(grid, common))
 save_summary(summary, Path("/content/drive/MyDrive/vcc/summary.json"))
 
-print(f"\\n{'condition':<16}{'model':<32}{'acc':>14}{'delta':>9}{'flip':>8}{'McNemar p':>11}")
-print("-" * 90)
-for condition, block in summary.items():
+print(f"n={len(common)} items, {summary['n_tests_in_family']} tests, "
+      f"{summary['correction']} corrected")
+print(f"\\n{'condition':<16}{'model':<26}{'acc':>14}{'delta':>9}{'flip':>8}"
+      f"{'p_raw':>9}{'p_holm':>9}{'sig':>5}")
+print("-" * 96)
+for condition, block in summary["conditions"].items():
     for model, stats in block["per_model"].items():
         acc = f"{stats['ref_accuracy']:.3f}->{stats['var_accuracy']:.3f}"
-        print(f"{condition:<16}{model.split('/')[-1]:<32}{acc:>14}"
-              f"{stats['delta']:>+9.3f}{stats['flip_rate']:>8.3f}{stats['mcnemar_p']:>11.4f}")
+        print(f"{condition:<16}{model.split('/')[-1]:<26}{acc:>14}"
+              f"{stats['delta']:>+9.3f}{stats['flip_rate']:>8.3f}"
+              f"{stats['mcnemar_p']:>9.4f}{stats['mcnemar_p_holm']:>9.4f}"
+              f"{('yes' if stats['significant'] else 'no'):>5}")
 """),
     code("""
 print("Ranking stability (does encoding reorder the models?)\\n")
-for condition, block in summary.items():
+for condition, block in summary["conditions"].items():
     ranking = block["ranking"]
     if ranking is None:
         print(f"{condition}: needs >=2 models")
