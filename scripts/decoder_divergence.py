@@ -15,6 +15,7 @@ model whether or not frame selection moved. Stage 3 is what tests that one.
 from __future__ import annotations
 
 import argparse
+import csv
 import sys
 from pathlib import Path
 
@@ -127,6 +128,71 @@ SHORT_NAMES = {
 }
 
 
+class RowWriter:
+    """Append rows to CSV as each video finishes, and resume from what is there.
+
+    A full sweep takes tens of minutes on a 2-vCPU machine, and a hosted runtime
+    can drop at any point in it. Writing only at the end means a disconnect at
+    the last video costs every video — which is exactly what happened once here,
+    losing four completed videos. Rows are flushed per video instead, and videos
+    already present are skipped on restart.
+    """
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self._writer = None
+        self._handle = None
+
+    def already_done(self) -> set[str]:
+        if self.path is None or not self.path.is_file():
+            return set()
+        with self.path.open(newline="", encoding="utf-8") as handle:
+            return {row["video"] for row in csv.DictReader(handle)}
+
+    def __enter__(self) -> RowWriter:
+        if self.path is None:
+            return self
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._existing = self.path.is_file() and self.path.stat().st_size > 0
+        self._handle = self.path.open("a", newline="", encoding="utf-8")
+        return self
+
+    def write(self, rows: list[dict]) -> None:
+        if self._handle is None or not rows:
+            return
+        if self._writer is None:
+            self._writer = csv.DictWriter(self._handle, fieldnames=list(rows[0]))
+            if not self._existing:
+                self._writer.writeheader()
+        self._writer.writerows(rows)
+        self._handle.flush()
+
+    def __exit__(self, *exc_info) -> None:
+        if self._handle is not None:
+            self._handle.close()
+
+    def read_all(self) -> list[dict]:
+        """Every row on disk, numeric columns restored from their string form."""
+        if self.path is None or not self.path.is_file():
+            return []
+        with self.path.open(newline="", encoding="utf-8") as handle:
+            return [_coerce(row) for row in csv.DictReader(handle)]
+
+
+def _coerce(row: dict) -> dict:
+    """CSV gives back strings; the table formatter needs numbers."""
+    restored = {}
+    for key, value in row.items():
+        if key in ("video", "condition"):
+            restored[key] = value
+            continue
+        try:
+            restored[key] = float(value)
+        except (TypeError, ValueError):
+            restored[key] = value
+    return restored
+
+
 def print_table(rows: list[dict], backends: dict) -> None:
     labels = list(backends)
     header = (
@@ -138,7 +204,7 @@ def print_table(rows: list[dict], backends: dict) -> None:
     for row in rows:
         cells = "".join(f"{row[f'{name}_identical']:>9.2f}" for name in labels)
         print(
-            f"{row['video'][:21]:<22}{row['condition']:<16}{row['n_keyframes']:>5}"
+            f"{row['video'][:21]:<22}{row['condition']:<16}{int(row['n_keyframes']):>5}"
             f"{row['mean_gop']:>9.0f}{row['kbps']:>9.0f}{cells}"
         )
     print("\nBackend columns: fraction of frames identical to a sequential decode of")
@@ -170,38 +236,43 @@ def main() -> int:
         print("error: no decode backends installed", file=sys.stderr)
         return 1
 
+    store = RowWriter(args.csv)
+    done = store.already_done()
+    if done:
+        print(f"resuming: {len(done)} video(s) already in {args.csv}")
+
     # Progress is printed per video and flushed. Without this the script was
     # silent for minutes, which is indistinguishable from a hang.
-    rows: list[dict] = []
-    for position, video in enumerate(videos, start=1):
-        print(f"[{position}/{len(videos)}] {video.name} ...", end="", flush=True)
-        try:
-            video_rows = analyse(video, args.work_dir, args.num_frames, backends)
-        except Exception as exc:
-            print(f" failed: {exc}", flush=True)
-            continue
-        rows.extend(video_rows)
-        worst = min(
-            (r[f"{name}_identical"] for r in video_rows for name in backends),
-            default=1.0,
-        )
-        print(f" done ({len(video_rows)} conditions, worst={worst:.2f})", flush=True)
+    fresh: list[dict] = []
+    with store:
+        for position, video in enumerate(videos, start=1):
+            if video.name in done:
+                print(f"[{position}/{len(videos)}] {video.name} ... cached", flush=True)
+                continue
+            print(f"[{position}/{len(videos)}] {video.name} ...", end="", flush=True)
+            try:
+                video_rows = analyse(video, args.work_dir, args.num_frames, backends)
+            except Exception as exc:
+                print(f" failed: {exc}", flush=True)
+                continue
+            store.write(video_rows)
+            fresh.extend(video_rows)
+            worst = min(
+                (r[f"{name}_identical"] for r in video_rows for name in backends),
+                default=1.0,
+            )
+            print(f" done ({len(video_rows)} conditions, worst={worst:.2f})", flush=True)
     print()
 
+    # Prefer what is on disk, so a resumed run reports the cached videos too.
+    rows = store.read_all() or fresh
     if not rows:
         print("error: no videos analysed successfully", file=sys.stderr)
         return 1
 
     print_table(rows, backends)
     if args.csv:
-        import csv
-
-        args.csv.parent.mkdir(parents=True, exist_ok=True)
-        with args.csv.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-            writer.writeheader()
-            writer.writerows(rows)
-        print(f"\nwrote {len(rows)} rows to {args.csv}")
+        print(f"\n{len(rows)} rows in {args.csv}")
     return 0
 
 
