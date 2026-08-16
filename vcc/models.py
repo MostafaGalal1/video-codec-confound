@@ -21,6 +21,13 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 DEFAULT_MODEL_ID = "Qwen/Qwen2.5-VL-3B-Instruct"
 
+# Cap on visual tokens per frame. Qwen's processors accept a pixel budget; at 32
+# frames an uncapped 720p clip can exhaust a 16GB GPU, and — more importantly for
+# this study — the budget is what decides how many tokens each frame becomes. It
+# is pinned rather than left to the checkpoint's default so that the same frame
+# yields the same token count for every model and every condition.
+DEFAULT_MAX_PIXELS = 360 * 420
+
 
 @dataclass(frozen=True)
 class MultipleChoiceQuestion:
@@ -68,8 +75,47 @@ def select_device(preferred: str | None = None) -> str:
     return "cpu"
 
 
+def resolve_dtype(device: str, dtype: str = "auto"):
+    """Torch dtype for a device. float32 on CPU: half precision there is slower."""
+    import torch
+
+    if dtype != "auto":
+        return getattr(torch, dtype)
+    return torch.float32 if device == "cpu" else torch.float16
+
+
+def _auto_vlm_class():
+    """The transformers auto-class that resolves a VLM checkpoint from its config.
+
+    Deliberately not a hard-coded architecture. The grid compares Qwen2.5-VL
+    against Qwen2-VL, which are different classes, and naming one of them here
+    means the second model fails to load *after* the first has already been
+    scored — the most expensive possible moment to discover it. The auto-class
+    was renamed across transformers releases, so both names are tried.
+    """
+    import transformers
+
+    for attribute in ("AutoModelForImageTextToText", "AutoModelForVision2Seq"):
+        cls = getattr(transformers, attribute, None)
+        if cls is not None:
+            return cls
+    raise ImportError(
+        "transformers exposes neither AutoModelForImageTextToText nor "
+        "AutoModelForVision2Seq; upgrade transformers"
+    )
+
+
+def _load_model(model_id: str, dtype):
+    """Load a VLM checkpoint, tolerating the dtype keyword rename."""
+    auto_class = _auto_vlm_class()
+    try:
+        return auto_class.from_pretrained(model_id, dtype=dtype)
+    except TypeError:
+        return auto_class.from_pretrained(model_id, torch_dtype=dtype)
+
+
 class QwenVideoQA:
-    """Qwen2.5-VL scored by the log-probability of each option letter."""
+    """A Qwen-family video LLM scored by the log-probability of each option letter."""
 
     def __init__(
         self,
@@ -77,22 +123,17 @@ class QwenVideoQA:
         *,
         device: str | None = None,
         dtype: str = "auto",
+        max_pixels: int = DEFAULT_MAX_PIXELS,
     ) -> None:
         import torch
-        from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
+
+        from transformers import AutoProcessor
 
         self.name = model_id
         self.device = select_device(device)
-        # float32 on CPU: half precision there is slower, not faster.
-        resolved = (
-            torch.float32
-            if self.device == "cpu"
-            else (torch.float16 if dtype == "auto" else getattr(torch, dtype))
-        )
-        self.processor = AutoProcessor.from_pretrained(model_id)
-        self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            model_id, dtype=resolved
-        ).to(self.device)
+        self.processor = AutoProcessor.from_pretrained(model_id, max_pixels=max_pixels)
+        self.model = _load_model(model_id, resolve_dtype(self.device, dtype))
+        self.model.to(self.device)
         self.model.eval()
         self._torch = torch
 
