@@ -117,8 +117,13 @@ def encode(
     return destination
 
 
-def keyframe_indices(path: Path) -> tuple[int, ...]:
-    """Frame indices of every keyframe, in decode order."""
+def scan_frames(path: Path) -> tuple[int, tuple[int, ...]]:
+    """Total frame count and keyframe indices, from a single ffprobe pass.
+
+    Reading both from one pass matters: this walks the whole stream, and doing
+    it twice (once to count, once to find keyframes) doubled the cost of every
+    condition in the grid.
+    """
     command = [
         _require_tool("ffprobe"),
         "-loglevel", "error",
@@ -128,34 +133,72 @@ def keyframe_indices(path: Path) -> tuple[int, ...]:
         str(path),
     ]
     frames = json.loads(_run(command)).get("frames", [])
-    return tuple(i for i, frame in enumerate(frames) if frame.get("key_frame") == 1)
+    keyframes = tuple(i for i, frame in enumerate(frames) if frame.get("key_frame") == 1)
+    return len(frames), keyframes
 
 
-def probe(path: Path, *, with_keyframes: bool = True) -> VideoProbe:
-    """Read stream properties. Keyframe scan decodes the file, so it is optional."""
-    if not path.is_file():
-        raise FileNotFoundError(f"video not found: {path}")
+def keyframe_indices(path: Path) -> tuple[int, ...]:
+    """Frame indices of every keyframe, in decode order."""
+    return scan_frames(path)[1]
+
+
+def _header(path: Path) -> dict:
+    """Stream and container metadata, without decoding anything."""
+    command = [
+        _require_tool("ffprobe"),
+        "-loglevel", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=nb_frames,width,height,duration",
+        "-show_entries", "format=duration",
+        "-of", "json",
+        str(path),
+    ]
+    return json.loads(_run(command))
+
+
+def _count_frames_by_decoding(path: Path) -> int:
+    """Exact frame count via full decode. Used only when the header lacks one."""
     command = [
         _require_tool("ffprobe"),
         "-loglevel", "error",
         "-select_streams", "v:0",
         "-count_frames",
-        "-show_entries", "stream=nb_read_frames,width,height,duration",
-        "-show_entries", "format=duration",
+        "-show_entries", "stream=nb_read_frames",
         "-of", "json",
         str(path),
     ]
-    payload = json.loads(_run(command))
+    stream = (json.loads(_run(command)).get("streams") or [{}])[0]
+    return int(stream.get("nb_read_frames") or 0)
+
+
+def probe(path: Path, *, with_keyframes: bool = True) -> VideoProbe:
+    """Read stream properties.
+
+    The frame count comes from the container header when it carries one, which
+    costs no decoding. Only files without `nb_frames` fall back to a counting
+    pass. When keyframes are requested the single `scan_frames` pass supplies
+    both, so the file is never walked more than once.
+    """
+    if not path.is_file():
+        raise FileNotFoundError(f"video not found: {path}")
+    payload = _header(path)
     stream = (payload.get("streams") or [{}])[0]
     duration = float(
         stream.get("duration") or payload.get("format", {}).get("duration") or 0.0
     )
+
+    if with_keyframes:
+        n_frames, keyframes = scan_frames(path)
+    else:
+        keyframes = ()
+        n_frames = int(stream.get("nb_frames") or 0) or _count_frames_by_decoding(path)
+
     return VideoProbe(
         path=path,
         duration_seconds=duration,
-        n_frames=int(stream.get("nb_read_frames") or 0),
+        n_frames=n_frames,
         width=int(stream.get("width") or 0),
         height=int(stream.get("height") or 0),
         size_bytes=path.stat().st_size,
-        keyframe_indices=keyframe_indices(path) if with_keyframes else (),
+        keyframe_indices=keyframes,
     )

@@ -108,12 +108,20 @@ def main() -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
+    # Progress is printed per video and flushed. Without this the script was
+    # silent for minutes, which is indistinguishable from a hang.
     rows: list[dict] = []
-    for video in videos:
+    for position, video in enumerate(videos, start=1):
+        print(f"[{position}/{len(videos)}] {video.name} ...", end="", flush=True)
         try:
-            rows.extend(analyse(video, args.work_dir, args.num_frames))
+            video_rows = analyse(video, args.work_dir, args.num_frames)
         except Exception as exc:
-            print(f"! {video.name}: {exc}", file=sys.stderr)
+            print(f" failed: {exc}", flush=True)
+            continue
+        rows.extend(video_rows)
+        worst = min(r["pyav_keyframe_only_identical"] for r in video_rows)
+        print(f" done ({len(video_rows)} conditions, worst kf_only={worst:.2f})", flush=True)
+    print()
 
     if not rows:
         print("error: no videos analysed successfully", file=sys.stderr)
