@@ -12,6 +12,7 @@ artifacts.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 # Deterministic decoding everywhere; a sampling temperature would add variance
@@ -24,9 +25,17 @@ DEFAULT_NUM_FRAMES = 32
 BOOTSTRAP_RESAMPLES = 10_000
 BOOTSTRAP_ALPHA = 0.05
 
-# libx264 preset held constant across conditions so that only the variable named
-# by each condition changes.
-_PRESET = ("-preset", "medium")
+# libx264 preset, held constant across every condition so that only the variable
+# named by each condition changes. It is deliberately *not* part of the grid.
+#
+# `veryfast` is the default because encoding dominates wall-clock on the 2-vCPU
+# machines this runs on: `medium` took ~37s per condition on a single TVBench
+# clip, which makes even a 6-video sweep impractical. The preset changes the
+# absolute rate-distortion tradeoff at a given CRF, but applies identically to
+# every condition, so cross-condition comparisons stay valid. Report whichever
+# value was used — it is an experimental parameter like any other.
+X264_PRESET = os.environ.get("VCC_X264_PRESET", "veryfast")
+_PRESET = ("-preset", X264_PRESET)
 # Audio is stripped in every re-encode. The models under test are visual-only,
 # and leaving audio in would make file-size comparisons meaningless.
 _NO_AUDIO = ("-an",)
