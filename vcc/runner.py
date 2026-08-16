@@ -141,19 +141,28 @@ def _cleanup_encodings(
 
 
 def estimate_peak_disk_bytes(
-    items: tuple[BenchmarkItem, ...], grid: tuple[EncodingCondition, ...]
+    items: tuple[BenchmarkItem, ...],
+    grid: tuple[EncodingCondition, ...],
+    *,
+    cleanup: bool = True,
 ) -> int:
-    """Rough peak working-set size for a streaming run: one item across the grid.
+    """Rough peak size of the re-encode working set, in bytes.
 
-    Uses the largest source video as the worst case, and treats each re-encode as
-    no larger than its source, which holds for every condition in the grid except
-    a near-lossless re-encode of an already-compressed file.
+    With `cleanup`, only one item's re-encodes exist at a time, so the worst case
+    is the largest source video across the grid. Without it every re-encode is
+    retained, so the whole corpus is on disk at once — much larger, and the price
+    of letting several models read byte-identical files (see `run_streaming`).
+
+    Each re-encode is treated as no larger than its source, which holds for every
+    condition in the grid except a near-lossless re-encode of an already
+    compressed file.
     """
     present = [i.video_path.stat().st_size for i in items if i.video_path.is_file()]
     if not present:
         return 0
     re_encoded = sum(1 for c in grid if not c.is_passthrough)
-    return max(present) * re_encoded
+    largest_or_total = max(present) if cleanup else sum(present)
+    return largest_or_total * re_encoded
 
 
 def run_streaming(
@@ -171,7 +180,18 @@ def run_streaming(
 
     Ordered item-major rather than condition-major so that peak disk is one video
     across the grid instead of the whole corpus re-encoded N times. Frames are
-    decoded once per (item, condition) and shared across models.
+    decoded once per (item, condition) and shared across every model in `models`.
+
+    `cleanup` trades disk against the strength of the pairing *between* models.
+    Models passed together here share one decode, so they see identical pixels
+    regardless. Models run in separate calls — the usual way to fit large models
+    on one GPU — do not: with cleanup the first call deletes the re-encodes and
+    the second regenerates them, so cross-model comparisons rest on ffmpeg being
+    bit-reproducible. With `cleanup=False` the files survive and `encode` returns
+    the existing path untouched, so the later model reads the very same bytes.
+    Prefer `cleanup=False` whenever the corpus fits on disk; reserve cleanup for
+    runs too large to retain, and then report models separately rather than
+    ranking them against each other.
 
     Safe to re-run: outcomes already in `store` are skipped, so a session that
     dies mid-run resumes from where it stopped.

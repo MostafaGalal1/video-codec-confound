@@ -225,6 +225,7 @@ Path(CHECKPOINT).parent.mkdir(parents=True, exist_ok=True)
 print("checkpointing to", CHECKPOINT)
 """),
     code("""
+import shutil
 from pathlib import Path
 from vcc.benchmark import load_manifest
 from vcc.config import PILOT_GRID
@@ -233,25 +234,41 @@ from vcc.runner import RunConfig, estimate_peak_disk_bytes
 items  = load_manifest(Path(MANIFEST))
 config = RunConfig(work_dir=Path("/content/work"), num_frames=32, backend="pyav_seek")
 
-peak_gb = estimate_peak_disk_bytes(items, PILOT_GRID) / 1e9
+# Re-encodes are retained, not streamed away, so the second model reads the same
+# files the first one did. Check this fits before starting.
+retained_gb = estimate_peak_disk_bytes(items, PILOT_GRID, cleanup=False) / 1e9
+free_gb = shutil.disk_usage("/content").free / 1e9
 print(f"{len(items)} items, {len(PILOT_GRID)} conditions")
-print(f"peak working set ~{peak_gb:.2f} GB (streaming deletes each item's re-encodes)")
+print(f"re-encodes retained: ~{retained_gb:.2f} GB against {free_gb:.1f} GB free")
+assert retained_gb < free_gb * 0.5, "not enough disk to retain re-encodes; see the note below"
 """),
     md("""
 ### One model at a time
 
-Two models are the minimum for a ranking claim, but holding both on a T4 is tight.
-The checkpoint store makes sequential runs equivalent to a joint one: each model's
-outcomes are recorded independently and combined at analysis time. The cost is
-re-encoding per model, which is CPU work, not GPU.
+Two models are the minimum for a ranking claim, but holding both on a T4 is tight,
+so they run in sequence and the checkpoint store combines them at analysis time.
+
+Sequential runs are **not** automatically equivalent to a joint one. Models scored in
+the same `run_streaming` call share a single decode, so they provably see identical
+pixels. Models scored in separate calls only do so if the re-encoded files still
+exist when the second model starts — otherwise they are regenerated, and every
+cross-model claim quietly depends on ffmpeg being bit-reproducible.
+
+So `cleanup=False` here. `encode` returns an existing file untouched, which makes
+the shared input a property of the code path rather than an assumption about the
+encoder. The cost is disk, which the cell above checks; the gain is that the ranking
+comparison is actually paired. The cell after the run verifies nothing was
+regenerated in between.
 """),
     code("""
 import gc, torch
 from vcc.models import QwenVideoQA
 from vcc.runner import run_streaming
 from vcc.store import OutcomeStore
+from vcc.verify import fingerprint_encodings
 
 MODEL_IDS = ["Qwen/Qwen2.5-VL-3B-Instruct", "Qwen/Qwen2-VL-2B-Instruct"]
+FINGERPRINTS = {}
 
 for model_id in MODEL_IDS:
     print(f"\\n=== {model_id} ===")
@@ -260,12 +277,27 @@ for model_id in MODEL_IDS:
         with OutcomeStore(Path(CHECKPOINT)) as store:
             run_streaming(
                 {model_id: model}, items, PILOT_GRID, config, store,
-                cleanup=True, on_error="skip", progress_every=5,
+                cleanup=False, on_error="skip", progress_every=5,
             )
     finally:
         del model
         gc.collect()
         torch.cuda.empty_cache()
+    FINGERPRINTS[model_id] = fingerprint_encodings(Path("/content/work") / "encoded")
+    print(f"encoded set: {len(FINGERPRINTS[model_id])} files")
+"""),
+    md("""
+Now check the claim rather than trusting it. Every model after the first must have
+read byte-identical inputs; if the runtime restarted mid-run the files were rebuilt,
+and this is where that shows up.
+"""),
+    code("""
+from vcc.verify import compare_fingerprints
+
+report = compare_fingerprints(FINGERPRINTS)
+print(report.describe())
+if not report.identical:
+    print("\\nCross-model ranking claims are NOT valid for the differing files above.")
 """),
     md("""
 ## 6. Analysis
