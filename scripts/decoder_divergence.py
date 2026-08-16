@@ -53,13 +53,42 @@ def usable_backends() -> dict:
     return usable
 
 
-def find_videos(root: Path, limit: int) -> list[Path]:
+def find_videos(root: Path, limit: int, max_seconds: float | None = None) -> list[Path]:
+    """Up to `limit` videos under `root`, optionally skipping long ones.
+
+    Cost here is dominated by full sequential decodes — three per condition, one
+    per decoding library — so a single long clip can outweigh a dozen short ones.
+    `max_seconds` bounds that. It is a cost control, not a sampling decision: the
+    mechanism under study is GOP structure, which the encoding grid sets directly
+    and which does not depend on clip length. How many clips it skipped is
+    printed, so the trim is visible rather than silent.
+    """
     if not root.is_dir():
         raise NotADirectoryError(f"not a directory: {root}")
     found = sorted(p for p in root.rglob("*") if p.suffix.lower() in VIDEO_SUFFIXES)
     if not found:
         raise FileNotFoundError(f"no videos under {root} (looked for {VIDEO_SUFFIXES})")
-    return found[:limit]
+    if max_seconds is None:
+        return found[:limit]
+
+    kept, skipped = [], 0
+    for path in found:
+        if len(kept) == limit:
+            break
+        try:
+            duration = probe(path, with_keyframes=False).duration_seconds
+        except Exception:
+            skipped += 1
+            continue
+        if duration > max_seconds:
+            skipped += 1
+            continue
+        kept.append(path)
+    if skipped:
+        print(f"note: skipped {skipped} video(s) longer than {max_seconds:.0f}s or unreadable")
+    if not kept:
+        raise FileNotFoundError(f"no videos under {root} shorter than {max_seconds}s")
+    return kept
 
 
 def analyse(video: Path, work_dir: Path, num_frames: int, backends: dict) -> list[dict]:
@@ -123,10 +152,15 @@ def main() -> int:
     parser.add_argument("--num-frames", type=int, default=32)
     parser.add_argument("--work-dir", type=Path, default=Path("./vcc_work/encoded"))
     parser.add_argument("--csv", type=Path, help="optional path to write results as CSV")
+    parser.add_argument(
+        "--max-seconds",
+        type=float,
+        help="skip videos longer than this; bounds decode cost, reported when it applies",
+    )
     args = parser.parse_args()
 
     try:
-        videos = find_videos(args.video_dir, args.limit)
+        videos = find_videos(args.video_dir, args.limit, args.max_seconds)
     except (NotADirectoryError, FileNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
