@@ -2,7 +2,10 @@
 numpy>=1.26
 scipy>=1.11
 
-# Decoding backends — needed for the CPU-only divergence experiment
+# Decoding backends — needed for the CPU-only divergence experiment.
+# decord is the sampler most published video-LLM eval code uses, so it is the
+# backend that matters most here; it ships wheels only for Linux/x86_64, so on
+# other platforms it is skipped and the run reports it as unmeasured.
 av>=12.0
 opencv-python-headless>=4.9
 
@@ -11,6 +14,8 @@ opencv-python-headless>=4.9
 # transformers>=4.49
 # accelerate>=0.34
 # qwen-vl-utils>=0.0.8
+
+decord ; platform_system == "Linux" and platform_machine == "x86_64"
 
 # Testing
 pytest>=8.0

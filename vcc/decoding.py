@@ -135,6 +135,39 @@ def decode_pyav_keyframe_only(path: Path, indices: tuple[int, ...]) -> DecodedFr
     return DecodedFrames("pyav_keyframe_only", indices, np.stack(frames))
 
 
+def decode_opencv_sequential(path: Path, indices: tuple[int, ...]) -> DecodedFrames:
+    """Reference decode within OpenCV: read every frame in order, keep the wanted ones.
+
+    Exists so that `decode_opencv_seek` can be compared against its *own*
+    library. Comparing it to the PyAV reference instead measures the two
+    libraries' YUV-to-RGB rounding as well as their frame selection, and the
+    former swamps the latter — see `frac_identical` in `DivergenceReport`.
+    """
+    cv2 = _import_cv2()
+    capture = cv2.VideoCapture(str(path))
+    if not capture.isOpened():
+        raise ValueError(f"OpenCV could not open {path}")
+    try:
+        wanted = set(indices)
+        collected: dict[int, np.ndarray] = {}
+        position = 0
+        while len(collected) < len(wanted):
+            ok, frame = capture.read()
+            if not ok:
+                break
+            if position in wanted:
+                collected[position] = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            position += 1
+    finally:
+        capture.release()
+    missing = wanted - collected.keys()
+    if missing:
+        raise ValueError(f"{path.name}: OpenCV could not reach frames {sorted(missing)[:5]}")
+    return DecodedFrames(
+        "opencv_sequential", indices, np.stack([collected[i] for i in indices])
+    )
+
+
 def decode_opencv_seek(path: Path, indices: tuple[int, ...]) -> DecodedFrames:
     """Seek with cv2.CAP_PROP_POS_FRAMES, the most common one-liner in eval code.
 
@@ -157,6 +190,49 @@ def decode_opencv_seek(path: Path, indices: tuple[int, ...]) -> DecodedFrames:
     finally:
         capture.release()
     return DecodedFrames("opencv_seek", indices, np.stack(frames))
+
+
+def decode_decord_batch(path: Path, indices: tuple[int, ...]) -> DecodedFrames:
+    """Random access via decord's `VideoReader.get_batch`.
+
+    This is the backend most video-LLM evaluation code actually runs — it is the
+    frame sampler in LLaVA-NeXT-Video, Video-ChatGPT and many others — which is
+    what makes it the one that matters here. A divergence in `pyav_keyframe_only`
+    only shows that a naive pattern is fragile; a divergence in decord says
+    published numbers were produced that way.
+
+    `num_threads=1` because decord's threaded reader can return frames in a
+    different order under load, and an ordering artifact would be indistinguishable
+    from the encoding effect under test.
+    """
+    decord = _import_decord()
+    reader = decord.VideoReader(str(path), num_threads=1)
+    frames = reader.get_batch(list(indices)).asnumpy()
+    return DecodedFrames("decord_batch", indices, frames)
+
+
+def decode_decord_sequential(path: Path, indices: tuple[int, ...]) -> DecodedFrames:
+    """Reference decode within decord: walk the reader in order, keep the wanted ones.
+
+    The same-library counterpart to `decode_decord_batch`, for the same reason
+    `decode_opencv_sequential` exists.
+    """
+    decord = _import_decord()
+    reader = decord.VideoReader(str(path), num_threads=1)
+    wanted = set(indices)
+    collected: dict[int, np.ndarray] = {}
+    for position in range(len(reader)):
+        if len(collected) == len(wanted):
+            break
+        frame = reader.next().asnumpy()
+        if position in wanted:
+            collected[position] = frame
+    missing = wanted - collected.keys()
+    if missing:
+        raise ValueError(f"{path.name}: decord could not reach frames {sorted(missing)[:5]}")
+    return DecodedFrames(
+        "decord_sequential", indices, np.stack([collected[i] for i in indices])
+    )
 
 
 def compare(first: DecodedFrames, second: DecodedFrames) -> DivergenceReport:
@@ -198,9 +274,61 @@ def _import_cv2():
     return cv2
 
 
+def _import_decord():
+    try:
+        import decord
+    except ImportError as exc:  # pragma: no cover - environment dependent
+        raise BackendUnavailable(
+            "decord not installed; pip install decord "
+            "(no wheel for macOS arm64 — this backend is Linux/x86 only)"
+        ) from exc
+    return decord
+
+
 AVAILABLE_BACKENDS = {
     "sequential": decode_sequential,
     "pyav_seek": decode_pyav_seek,
     "pyav_keyframe_only": decode_pyav_keyframe_only,
     "opencv_seek": decode_opencv_seek,
+    "opencv_sequential": decode_opencv_sequential,
+    "decord_batch": decode_decord_batch,
+    "decord_sequential": decode_decord_sequential,
 }
+
+# Which sequential decode each seek backend must be measured against. Pairing a
+# backend with a *different* library's reference measures colorimetry as well as
+# frame selection: OpenCV and PyAV disagree by ~0.7 mean absolute levels on
+# identical frames, which is enough to make every frame compare as non-identical
+# while the returned frames are in fact correct.
+REFERENCE_FOR = {
+    "pyav_seek": "sequential",
+    "pyav_keyframe_only": "sequential",
+    "opencv_seek": "opencv_sequential",
+    "decord_batch": "decord_sequential",
+}
+
+_IMPORTERS = {
+    "sequential": _import_av,
+    "pyav_seek": _import_av,
+    "pyav_keyframe_only": _import_av,
+    "opencv_seek": _import_cv2,
+    "opencv_sequential": _import_cv2,
+    "decord_batch": _import_decord,
+    "decord_sequential": _import_decord,
+}
+
+
+def available_backend_names() -> tuple[str, ...]:
+    """Backends whose underlying library is importable in this environment.
+
+    Reported rather than assumed so that a run on a machine missing decord is
+    visibly a narrower experiment instead of a silently different one.
+    """
+    usable = []
+    for name, importer in _IMPORTERS.items():
+        try:
+            importer()
+        except BackendUnavailable:
+            continue
+        usable.append(name)
+    return tuple(usable)

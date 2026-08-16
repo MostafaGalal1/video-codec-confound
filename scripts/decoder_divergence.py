@@ -22,21 +22,35 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from vcc.config import FULL_GRID  # noqa: E402
 from vcc.decoding import (  # noqa: E402
+    AVAILABLE_BACKENDS,
+    REFERENCE_FOR,
+    available_backend_names,
     compare,
-    decode_opencv_seek,
-    decode_pyav_keyframe_only,
-    decode_pyav_seek,
-    decode_sequential,
 )
 from vcc.encoding import encode, probe  # noqa: E402
 from vcc.sampling import linspace_indices  # noqa: E402
 
 VIDEO_SUFFIXES = (".mp4", ".mkv", ".avi", ".mov", ".webm")
-SEEK_BACKENDS = {
-    "pyav_seek": decode_pyav_seek,
-    "pyav_keyframe_only": decode_pyav_keyframe_only,
-    "opencv_seek": decode_opencv_seek,
-}
+CANDIDATE_BACKENDS = ("pyav_seek", "pyav_keyframe_only", "opencv_seek", "decord_batch")
+
+
+def usable_backends() -> dict:
+    """Candidate seek backends installed here, each mapped to its own reference.
+
+    A backend that is missing is dropped from the table rather than crashing the
+    run, but it is named on stdout: a narrower experiment must not be mistaken
+    for a clean result.
+    """
+    present = set(available_backend_names())
+    usable = {
+        name: (AVAILABLE_BACKENDS[name], AVAILABLE_BACKENDS[REFERENCE_FOR[name]])
+        for name in CANDIDATE_BACKENDS
+        if name in present and REFERENCE_FOR[name] in present
+    }
+    absent = [name for name in CANDIDATE_BACKENDS if name not in usable]
+    if absent:
+        print(f"note: backend(s) unavailable and not measured: {', '.join(absent)}")
+    return usable
 
 
 def find_videos(root: Path, limit: int) -> list[Path]:
@@ -48,7 +62,7 @@ def find_videos(root: Path, limit: int) -> list[Path]:
     return found[:limit]
 
 
-def analyse(video: Path, work_dir: Path, num_frames: int) -> list[dict]:
+def analyse(video: Path, work_dir: Path, num_frames: int, backends: dict) -> list[dict]:
     rows = []
     for condition in FULL_GRID:
         path = encode(video, condition, work_dir)
@@ -58,7 +72,6 @@ def analyse(video: Path, work_dir: Path, num_frames: int) -> list[dict]:
                 f"{video.name}: only {details.n_frames} frames, need {num_frames}"
             )
         indices = linspace_indices(details.n_frames, num_frames)
-        reference = decode_sequential(path, indices)
         row = {
             "video": video.name,
             "condition": condition.name,
@@ -66,31 +79,41 @@ def analyse(video: Path, work_dir: Path, num_frames: int) -> list[dict]:
             "mean_gop": details.mean_gop_length,
             "kbps": details.bitrate_kbps,
         }
-        for label, decoder in SEEK_BACKENDS.items():
-            report = compare(reference, decoder(path, indices))
+        # Each backend against its own library's sequential decode, so that
+        # colour-conversion differences cancel and only frame choice remains.
+        for label, (decoder, reference_decoder) in backends.items():
+            report = compare(reference_decoder(path, indices), decoder(path, indices))
             row[f"{label}_identical"] = report.frac_identical
             row[f"{label}_mad"] = report.mean_abs_diff
         rows.append(row)
     return rows
 
 
-def print_table(rows: list[dict]) -> None:
+# Column headings are shortened only for display; CSV keeps the full backend name.
+SHORT_NAMES = {
+    "pyav_seek": "seek",
+    "pyav_keyframe_only": "kf_only",
+    "opencv_seek": "opencv",
+    "decord_batch": "decord",
+}
+
+
+def print_table(rows: list[dict], backends: dict) -> None:
+    labels = list(backends)
     header = (
         f"{'video':<22}{'condition':<16}{'#kf':>5}{'meanGOP':>9}{'kbps':>9}"
-        f"{'seek':>9}{'kf_only':>9}{'opencv':>9}"
+        + "".join(f"{SHORT_NAMES.get(name, name):>9}" for name in labels)
     )
     print(header)
     print("-" * len(header))
     for row in rows:
+        cells = "".join(f"{row[f'{name}_identical']:>9.2f}" for name in labels)
         print(
             f"{row['video'][:21]:<22}{row['condition']:<16}{row['n_keyframes']:>5}"
-            f"{row['mean_gop']:>9.0f}{row['kbps']:>9.0f}"
-            f"{row['pyav_seek_identical']:>9.2f}"
-            f"{row['pyav_keyframe_only_identical']:>9.2f}"
-            f"{row['opencv_seek_identical']:>9.2f}"
+            f"{row['mean_gop']:>9.0f}{row['kbps']:>9.0f}{cells}"
         )
-    print("\nColumns seek/kf_only/opencv: fraction of frames identical to a")
-    print("sequential decode of the same file. 1.00 means the decode path is safe.")
+    print("\nBackend columns: fraction of frames identical to a sequential decode of")
+    print("the same file. 1.00 means that decode path is frame-accurate and safe.")
 
 
 def main() -> int:
@@ -108,26 +131,34 @@ def main() -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
+    backends = usable_backends()
+    if not backends:
+        print("error: no decode backends installed", file=sys.stderr)
+        return 1
+
     # Progress is printed per video and flushed. Without this the script was
     # silent for minutes, which is indistinguishable from a hang.
     rows: list[dict] = []
     for position, video in enumerate(videos, start=1):
         print(f"[{position}/{len(videos)}] {video.name} ...", end="", flush=True)
         try:
-            video_rows = analyse(video, args.work_dir, args.num_frames)
+            video_rows = analyse(video, args.work_dir, args.num_frames, backends)
         except Exception as exc:
             print(f" failed: {exc}", flush=True)
             continue
         rows.extend(video_rows)
-        worst = min(r["pyav_keyframe_only_identical"] for r in video_rows)
-        print(f" done ({len(video_rows)} conditions, worst kf_only={worst:.2f})", flush=True)
+        worst = min(
+            (r[f"{name}_identical"] for r in video_rows for name in backends),
+            default=1.0,
+        )
+        print(f" done ({len(video_rows)} conditions, worst={worst:.2f})", flush=True)
     print()
 
     if not rows:
         print("error: no videos analysed successfully", file=sys.stderr)
         return 1
 
-    print_table(rows)
+    print_table(rows, backends)
     if args.csv:
         import csv
 
