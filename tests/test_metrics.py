@@ -13,14 +13,7 @@ from vcc.metrics import (
     flip_stats,
     paired_bootstrap_delta_ci,
 )
-
-
-def outcomes(pattern: str, prefix: str = "i") -> tuple[ItemOutcome, ...]:
-    """Build outcomes from a string of '1' (correct) and '0' (wrong)."""
-    return tuple(
-        ItemOutcome(item_id=f"{prefix}{n}", correct=char == "1")
-        for n, char in enumerate(pattern)
-    )
+from vcc.testing import outcomes
 
 
 class TestAccuracy:

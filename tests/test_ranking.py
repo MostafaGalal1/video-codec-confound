@@ -5,17 +5,7 @@ from __future__ import annotations
 import pytest
 
 from vcc.ranking import ranking_comparison
-from tests.test_metrics import outcomes
-
-
-def model_outcomes(n_correct: int, total: int = 100) -> tuple:
-    """Outcomes where the first `n_correct` items are correct.
-
-    Nesting correctness this way makes the discordant counts between two models
-    exactly the difference in their scores, which keeps expected p-values
-    hand-checkable.
-    """
-    return outcomes("1" * n_correct + "0" * (total - n_correct))
+from vcc.testing import nested_outcomes as model_outcomes
 
 
 class TestStableOrdering:
